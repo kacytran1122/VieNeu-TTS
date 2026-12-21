@@ -277,3 +277,29 @@ Run the hook and replay tests without downloading a model:
 ```bash
 python -m pytest -q tests/test_content_guard_integration.py tests/test_replay_v3turbo_batch.py
 ```
+
+## Experimental offline replay for #249
+
+Save the Whisper recipe above as `whisper_tail_guard.py` next to
+`scripts/replay_whisper_eos.py`. From a checkout with VieNeu installed, run:
+
+```bash
+python scripts/replay_whisper_eos.py /path/to/evidence
+```
+
+The replay reads the saved 48 kHz experiment files (`triples.csv`, `signals.json`,
+`audio.npz`, and per-case scores and waveforms in `scores/`). It uses the
+recorded stop signal and minimum frame count. No model is loaded. The voice
+inputs, recordings and transcripts stay outside Git.
+
+Whisper's existing trims take priority. For an unchanged clip, the fallback
+requires an early EOS signal, a transcript matching every requested word
+followed by extra words, and at least 100 ms of quiet near the signal with
+sound afterward. It keeps the original samples up to the middle of the gap.
+Short texts and texts with repeated words bypass the fallback.
+
+In 784 saved cases, 11 Whisper trims were preserved and two additional clips
+were shortened. We replayed 148 waveforms and checked the other 636 decisions
+using transcripts, stop signals and recorded hashes. The rule was chosen after
+inspecting these clips and can still cut valid speech. It runs only in this
+replay, independently of the optional `retry_ending` experiment.
