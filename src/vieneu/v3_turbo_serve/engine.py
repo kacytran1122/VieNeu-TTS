@@ -128,12 +128,20 @@ class V3TurboBatchEngine:
         max_retries: int = 2,
         frame_cap: bool = True,
         recover_late_eos: bool = False,
+        retry_ending: bool = False,
     ) -> List[np.ndarray]:
         """Generate a waveform for each request in one batched run.
 
         ``temperature`` is a scalar applied to every codebook. ``repetition_penalty``
         (default 1.2, matching the single-path engine) down-weights codes already
         produced per row/codebook to avoid repetition artifacts.
+
+        Experimental ``retry_ending=True`` retries a delayed stop with 12 short
+        continuations. Nine nearby stops and a quiet ending normally suffice.
+        Eight votes trigger one more batch. If that yields seven or eight
+        votes, check both batches for agreement and silence before accepting
+        an ending. Skip this extra check for text with an internal pause.
+        Only use one recovery strategy at a time.
 
         Experimental ``recover_late_eos`` inspects per-row stop logits before
         waveform decoding. It uses the native path and can shorten speech.
@@ -175,6 +183,10 @@ class V3TurboBatchEngine:
         # Trần frame RIÊNG từng row (luôn > floor chặn-dưới nên không kích retry).
         caps = ([min(max_new_frames, max_expected_frames(r["phonemes"])) for r in reqs]
                 if frame_cap else None)
+        if retry_ending:
+            if recover_late_eos:
+                raise ValueError("Choose either retry_ending or recover_late_eos")
+            sampling["retry_ending"] = True
         if recover_late_eos:
             sampling["recover_late_eos"] = True
         codes = self._generate_codes_batch(reqs, frame_caps=caps, **sampling)
@@ -247,6 +259,8 @@ class V3TurboBatchEngine:
         use_cudagraph: bool = False,
         frame_caps: Optional[List[int]] = None,
         recover_late_eos: bool = False,
+        retry_ending: bool = False,
+        prefix: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         """One batched generation pass; returns per-row codes ``(T, n_vq)`` (no decode).
 
@@ -264,7 +278,9 @@ class V3TurboBatchEngine:
         # capture may run meanwhile. Released before the fused path, which takes
         # _fused_lock (see the lock order in __init__).
         with CAPTURE_LOCK.shared():
-            embeds_list = [self._prompt_embeds(r) for r in requests]
+            # All retry rows branch from the same prompt and acoustic prefix.
+            prompts = requests if prefix is None else requests[:1]
+            embeds_list = [self._prompt_embeds(r) for r in prompts]
 
             # Per-request speaker anchor, stacked to (B, D), re-added at every decode step
             # (broadcast over the single new row). None when the model has no speaker encoder.
@@ -272,7 +288,8 @@ class V3TurboBatchEngine:
             batch_spk = torch.cat(spk_list, dim=0) if (spk_list and spk_list[0] is not None) else None
         B = len(requests)
 
-        if self.use_fused and dev.type == "cuda" and not recover_late_eos:
+        eager = recover_late_eos or retry_ending or prefix is not None
+        if self.use_fused and dev.type == "cuda" and not eager:
             return self._generate_codes_fused(
                 embeds_list, batch_spk, frame_caps,
                 temperature=temperature, top_k=top_k, top_p=top_p,
@@ -284,8 +301,21 @@ class V3TurboBatchEngine:
         # (matches the single-path decode_one_frame). None when the penalty is disabled.
         history = ([RepetitionHistory(n_vq, repetition_window) for _ in range(B)]
                    if not math.isclose(repetition_penalty, 1.0) else None)
+        if prefix is not None:
+            with CAPTURE_LOCK.shared():
+                tokens = prefix.new_full((1, len(prefix), n_vq + 1), sgs)
+                tokens[0, :, 1:] = prefix
+                speaker = batch_spk[:1] if batch_spk is not None else None
+                extra = self.model._build_inputs_embeds(tokens, speaker_emb=speaker)[0]
+                embeds_list = [torch.cat((embeds_list[0], extra))] * B
+                frames = prefix.tolist() if history else []
+            if history:
+                for frame in frames:
+                    for ch, code in enumerate(frame):
+                        for hist in history:
+                            hist[ch].add(code)
         # CUDA graph bakes in a static step → incompatible with dynamic rep-penalty.
-        use_graph = not recover_late_eos and use_cudagraph and dev.type == "cuda" and math.isclose(repetition_penalty, 1.0)
+        use_graph = not eager and use_cudagraph and dev.type == "cuda" and math.isclose(repetition_penalty, 1.0)
         graphed = self._get_graph(B, temperature, top_k, top_p) if use_graph else None
 
         # The per-op loop is GPU work, not a capture: it holds CAPTURE_LOCK shared
@@ -293,8 +323,9 @@ class V3TurboBatchEngine:
         # frame rather than the whole batch.
         with CAPTURE_LOCK.shared():
             h, cache, mask, pos = self.bb.prefill(embeds_list)   # h: (B, H)
+        probabilities = []
         margins = []
-        natural_stop = [False] * B if recover_late_eos else None
+        natural_stop = [False] * B if recover_late_eos or retry_ending else None
         finished = [False] * B
         codes_per_req: List[List[torch.Tensor]] = [[] for _ in range(B)]
 
@@ -311,6 +342,8 @@ class V3TurboBatchEngine:
                     )
                     logits = self.model.text_lm_head(prefill_out[:, 0]).float()
                     is_eos = logits.argmax(-1) == eos_id
+                    if retry_ending:
+                        probabilities.append(logits.softmax(-1)[:, eos_id].clone())
                     if recover_late_eos:
                         margins.append(logits[:, eos_id] - logits[:, sgs])
                 for b in range(B):
@@ -346,11 +379,54 @@ class V3TurboBatchEngine:
                     floor = _min_expected_frames(phonemes)
                     keep = stop_length(scores[:len(row)], floor)
                     del row[keep:]
-            return [
+            outputs = [
                 torch.stack(codes_per_req[b]) if codes_per_req[b]
                 else torch.zeros(0, cfg.n_vq, dtype=torch.long)
                 for b in range(B)
             ]
+
+            if probabilities:
+                scores = torch.stack(probabilities, dim=1).tolist()
+        if probabilities:
+            del cache
+            self._retry_endings(
+                requests, outputs, natural_stop, scores,
+                temperature=temperature, top_k=top_k, top_p=top_p,
+                repetition_penalty=repetition_penalty, repetition_window=repetition_window,
+            )
+        return outputs
+
+    def _retry_endings(self, requests, outputs, stopped, probabilities, **sampling):
+        from .ending_retry import qualifying_endings, retry_start, select_ending
+
+        for i, req in enumerate(requests):
+            if not stopped[i]:
+                continue
+            text = _MARKUP_RE.sub("", req.get("text") or req["phonemes"])
+            start = retry_start(text, probabilities[i][:len(outputs[i])])
+            if start is None:
+                continue
+            prefix = outputs[i][:start]
+            endings = self._generate_codes_batch(
+                [req] * 12, prefix=prefix, max_new_frames=12, **sampling)
+            first = None
+            if len(qualifying_endings(endings)) == 8:
+                first = endings
+                endings = self._generate_codes_batch(
+                    [req] * 12, prefix=prefix, max_new_frames=12, **sampling)
+            with CAPTURE_LOCK.shared():
+                chosen = select_ending(
+                    prefix, endings, _min_expected_frames(req["phonemes"]),
+                    lambda c: self.tts._decode_codes(c.cpu()),
+                    getattr(self.tts, "sample_rate", 48000),
+                )
+                if chosen is None and first is not None and not re.search(r"(?:\.{2,}|…|[,;:—–])\s*\w", text):
+                    from .ending_retry import confirm
+                    chosen = confirm(prefix, first, endings, _min_expected_frames(req["phonemes"]),
+                                     lambda c: self.tts._decode_codes(c.cpu()),
+                                     getattr(self.tts, "sample_rate", 48000))
+            if chosen is not None:
+                outputs[i] = chosen
 
     # Frames a fused graph's code buffer holds; a call may ask for fewer.
     FUSED_MAX_FRAMES = 512

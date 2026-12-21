@@ -75,3 +75,33 @@ def test_guard_receives_overridden_text(monkeypatch, batch):
     else:
         sdk.infer("BTC is here.", **kwargs)
     assert seen == ["bitcoin is here."]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_retry_ending_uses_pytorch_batch_engine_for_one_chunk(monkeypatch, batch):
+    sdk = _sdk(monkeypatch)
+    del sdk._infer_chunks
+    sdk._fused_available = lambda: False
+    monkeypatch.setattr(v3turbo, "_phonemize", lambda text, _: text)
+    calls = []
+
+    class Engine:
+        def generate_batch(self, reqs, **kw):
+            calls.append((reqs[0]["text"], kw["retry_ending"]))
+            return [np.ones(3)]
+
+    sdk._get_batch_engine = lambda: Engine()
+    if batch:
+        sdk.infer_batch(["Hello"], retry_ending=True)
+    else:
+        sdk.infer("Hello", retry_ending=True)
+    assert calls == [("Hello", True)]
+    sdk._get_batch_engine = lambda: None
+    with pytest.raises(ValueError, match="PyTorch"):
+        sdk.infer("Hello", retry_ending=True)
+
+
+def test_stream_rejects_ending_retry():
+    sdk = object.__new__(v3turbo.V3TurboVieNeuTTS)
+    with pytest.raises(ValueError, match="cannot stream"):
+        next(sdk.infer_stream("Hello", retry_ending=True))

@@ -581,6 +581,10 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         # decide how many share a forward.
         if engine is None and self._fused_available():
             engine = self._get_batch_engine()
+        if sampling.get("retry_ending") and engine is None:
+            engine = self._get_batch_engine()
+            if engine is None:
+                raise ValueError("retry_ending requires the PyTorch backend")
         phs = [_phonemize(c, phoneme_dict) for c in chunks]
 
         def _one(ph: str) -> np.ndarray:
@@ -600,6 +604,7 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
             idxs = order[i:i + batch_size]
             reqs = [{
                 "phonemes": phs[j],
+                **({"text": chunks[j]} if sampling.get("retry_ending") else {}),
                 "speaker_emb": speaker_emb, "ref_codes": ref_codes,
                 "use_ref_codes": use_ref_codes,
             } for j in idxs]
@@ -634,6 +639,7 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         text_overrides: Optional[Dict[str, str]] = None,
         content_guard: Optional[Callable[[np.ndarray, int, str], np.ndarray]] = None,
         math_mode: bool = False,
+        retry_ending: bool = False,
         **kwargs: Any,
     ) -> np.ndarray:
         """Synthesize ``text`` into one 48 kHz waveform.
@@ -651,6 +657,9 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         sea-g2p's ``overrides``: keys are case-sensitive and match whole tokens only
         (``BTC`` does not touch ``TT-BTC``). Use it for abbreviations whose reading
         depends on the domain; use ``phoneme_dict`` to fix the pronunciation of a word.
+        Experimental ``retry_ending=True`` resamples suspected late endings on
+        PyTorch before the content guard. Repeated words disable retries.
+
         ``content_guard(audio, sample_rate, normalized_text)`` returns the audio
         to use for each completed chunk before joining and watermarking.
         """
@@ -671,6 +680,8 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
             repetition_window=repetition_window,
         )
         # GPU gộp các chunk vào cùng forward; CPU/1-chunk chạy tuần tự (xem _infer_chunks).
+        if retry_ending:
+            sampling["retry_ending"] = True
         all_wavs = self._infer_chunks(
             chunks, speaker_emb, ref_codes, use_ref_codes, bs, sampling, phoneme_dict
         )
@@ -705,6 +716,7 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         text_overrides: Optional[Dict[str, str]] = None,
         content_guard: Optional[Callable[[np.ndarray, int, str], np.ndarray]] = None,
         math_mode: bool = False,
+        retry_ending: bool = False,
         **kwargs: Any,
     ) -> Generator[np.ndarray, None, None]:
         """Synthesize ``text`` and yield 48 kHz float32 audio as it is generated.
@@ -719,6 +731,8 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         Content verification requires a completed chunk; use :meth:`infer` or
         :meth:`infer_batch` when passing a ``content_guard``.
         """
+        if retry_ending:
+            raise ValueError("retry_ending requires complete audio and cannot stream")
         if content_guard is not None:
             raise ValueError("content_guard requires infer() or infer_batch(); streaming audio is already emitted")
         if math_mode:
@@ -842,6 +856,7 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         text_overrides: Optional[Dict[str, str]] = None,
         content_guard: Optional[Callable[[np.ndarray, int, str], np.ndarray]] = None,
         math_mode: bool = False,
+        retry_ending: bool = False,
         **kwargs: Any,
     ) -> List[np.ndarray]:
         """Synthesize many texts, returning one waveform each (same order as ``texts``).
@@ -852,6 +867,9 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         On CPU (ONNX) this runs sequentially. Output equals per-text ``infer`` (equivalent,
         not bit-identical to the single path, since sampling runs batched).
         ``phoneme_dict`` and ``text_overrides``: see :meth:`infer`.
+        Experimental ``retry_ending=True`` resamples suspected late endings on
+        PyTorch before the content guard. Repeated words disable retries.
+
         ``content_guard`` checks each completed chunk before regrouping and
         watermarking, just as in :meth:`infer`.
         """
@@ -885,6 +903,8 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         if not flat_chunks:
             return [empty for _ in texts]
 
+        if retry_ending:
+            sampling["retry_ending"] = True
         flat_wavs = self._infer_chunks(
             flat_chunks, speaker_emb, ref_codes, use_ref_codes, bs, sampling, phoneme_dict
         )

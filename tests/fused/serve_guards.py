@@ -11,6 +11,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -695,3 +696,104 @@ def test_late_eos_is_opt_in_and_respects_per_row_stops(monkeypatch, enabled, req
                                       frame_caps=[14, 14, 13], **kwargs)
     for row, length in zip(codes, expected, strict=True):
         assert row[:, 0].tolist() == list(range(1, length + 1))
+
+
+def test_retry_requires_a_late_signal_without_repeated_words():
+    from vieneu.v3_turbo_serve.ending_retry import retry_start
+
+    scores = [0.] * 6 + [0.1] + [0.] * 6 + [0.9]
+    assert retry_start("Good morning", scores) == 2
+    assert retry_start("Go, go!", scores) is None
+    assert retry_start("Good morning", scores[4:]) is None
+    assert retry_start("Good morning", scores[:-2] + [0.9]) is None
+    assert retry_start("Good morning", [0.] * 14) is None
+
+
+def test_retry_requires_nine_real_stops_and_two_quiet_frames():
+    from vieneu.v3_turbo_serve.ending_retry import select_ending
+
+    prefix = torch.ones(4, 1)
+    endings = [torch.full((6, 1), i) for i in range(8)]
+    endings.extend([torch.ones(12, 1)] * 4)
+    calls = []
+
+    def decode(codes):
+        calls.append(int(codes[-1, 0]))
+        return np.array([1., 0., 0.02 if len(calls) == 1 else 0.])
+
+    assert select_ending(prefix, endings, 1, decode, 12.5) is None
+    assert not calls
+    endings[8] = torch.full((6, 1), 8)
+    result = select_ending(prefix, endings, 1, decode, 12.5)
+    assert calls == [4, 3]
+    assert torch.equal(result, torch.cat([prefix, endings[3]]))
+    assert select_ending(prefix, endings, 11, decode, 12.5) is None
+    for sample in (np.nan, 0.02):
+        assert select_ending(prefix, endings, 1, lambda c: np.array([1., sample, 0.]), 12.5) is None
+
+
+def test_retry_skips_capped_rows_and_preserves_sampling(monkeypatch):
+    eng = _engine(monkeypatch)
+    eng.tts.sample_rate = 100
+    eng.tts._decode_codes = lambda c: np.r_[1., np.zeros(16)]
+    calls = []
+
+    def generate(requests, **kw):
+        calls.append(kw)
+        assert len(requests) == 12
+        return [torch.ones(6, 1)] * 12
+
+    monkeypatch.setattr(eng, "_generate_codes_batch", generate)
+    codes = [torch.zeros(16, 1)] * 2
+    probs = [[0.] * 6 + [.15] + [0.] * 8 + [.9]] * 2
+    eng._retry_endings([{"phonemes": "hello"}] * 2, codes, [True, False], probs, top_k=9)
+    assert [len(c) for c in codes] == [8, 16]
+    assert len(calls) == 1 and calls[0]["top_k"] == 9
+    assert len(calls[0]["prefix"]) == 2
+
+
+@pytest.mark.parametrize("counts, quiet, selected", [
+    ([7], True, False),
+    ([8, 7], True, True),
+    ([8, 7], False, False),
+    ([8, 8], True, True),
+    ([8, 8], False, False),
+    ([8, 6], True, False),
+    ([8, 9], True, True),
+    ([8, 12], False, False),
+    ([9], True, True),
+    ([9], False, False),
+])
+def test_retry_only_resamples_one_split_vote(monkeypatch, counts, quiet, selected):
+    eng = _engine(monkeypatch)
+    eng.tts.sample_rate = 100
+    eng.tts._decode_codes = lambda c: np.r_[1., np.full(16, 0. if quiet else 1.)]
+    original = torch.zeros(16, 1)
+    outputs = [original]
+    calls = []
+
+    def generate(requests, **kw):
+        assert len(requests) == 12 and kw["max_new_frames"] == 12
+        assert torch.equal(kw["prefix"], original[:2])
+        assert kw["top_k"] == 7
+        votes = counts[len(calls)]
+        calls.append(votes)
+        return [torch.full((6 if j < votes else 12, 1), len(calls)) for j in range(12)]
+
+    monkeypatch.setattr(eng, "_generate_codes_batch", generate)
+    eng._retry_endings([{"phonemes": "hello"}], outputs, [True],
+                       [[0.] * 6 + [.15] + [0.] * 8 + [.9]], top_k=7)
+    assert calls == counts
+    if selected:
+        round_used = 1 if counts[-1] < 9 else len(calls)
+        assert outputs[0][:, 0].tolist() == [0, 0] + [round_used] * 6
+    else:
+        assert outputs[0] is original
+
+    if counts in ([8, 7], [8, 8]) and quiet:
+        calls.clear()
+        paused = [original]
+        eng._retry_endings([{"phonemes": "hello", "text": "wait... now"}], paused, [True],
+                           [[0.] * 6 + [.15] + [0.] * 8 + [.9]], top_k=7)
+        assert calls == counts
+        assert paused[0] is original
